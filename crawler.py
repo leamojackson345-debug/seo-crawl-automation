@@ -48,7 +48,7 @@ def clean(url: str) -> str:
     return urldefrag(url.strip())[0]
 
 
-def fetch(session, url, timeout, ua, delay):
+def fetch(session, url, timeout, ua, delay, _retried=False):
     """Fetch one URL without following redirects. Returns (record, links)."""
     if delay:
         time.sleep(delay)
@@ -74,6 +74,9 @@ def fetch(session, url, timeout, ua, delay):
 
     if 300 <= r.status_code < 400 and r.headers.get("Location"):
         target = clean(urljoin(url, r.headers["Location"]))
+        if target == url and not _retried:
+            r.close()  # same-URL redirect (usually sets a cookie): retry once with the cookie
+            return fetch(session, url, timeout, ua, 0, _retried=True)
         rec["Redirect URL"] = target
         links.append(target)
         r.close()
@@ -100,10 +103,14 @@ def fetch(session, url, timeout, ua, delay):
     return rec, links
 
 
-def crawl(start, max_pages, workers, delay, timeout, ua, excludes=()):
+def crawl(start, max_pages, workers, delay, timeout, ua, excludes=(), max_minutes=None):
     start = clean(start)
     root = host_key(start)
     session = requests.Session()
+    session.headers.update({
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
     session.mount("https://", requests.adapters.HTTPAdapter(pool_maxsize=workers))
     session.mount("http://", requests.adapters.HTTPAdapter(pool_maxsize=workers))
 
@@ -120,6 +127,7 @@ def crawl(start, max_pages, workers, delay, timeout, ua, excludes=()):
         rp = None
         print(f"robots.txt not reachable ({type(exc).__name__}): ignoring it")
 
+    deadline = time.time() + max_minutes * 60 if max_minutes else None
     depth = {start: 0}
     records: dict[str, dict] = {}
     inlinks: dict[str, set[str]] = {}
@@ -130,6 +138,9 @@ def crawl(start, max_pages, workers, delay, timeout, ua, excludes=()):
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while queue and len(records) < max_pages:
+            if deadline and time.time() > deadline:
+                print(f"Time limit of {max_minutes} minutes reached: stopping and saving what was crawled")
+                break
             batch = queue[: max_pages - len(records)]
             queue = queue[len(batch):]
             to_fetch = []
@@ -169,20 +180,22 @@ def main():
     ap.add_argument("--workers", type=int, default=5)
     ap.add_argument("--delay", type=float, default=0.0, help="Seconds to wait before each request, per worker")
     ap.add_argument("--timeout", type=int, default=20)
+    ap.add_argument("--max-minutes", type=float, default=None, help="Stop crawling after this many minutes and save results")
     ap.add_argument("--exclude", action="append", default=[], help="Regex of URLs not to crawl (repeatable)")
     ap.add_argument("--no-default-excludes", action="store_true")
-    ap.add_argument("--user-agent", default="SEO-Audit-Bot/1.0 (+technical SEO monitoring)")
+    ap.add_argument("--user-agent", default="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 SEO-Audit/1.0")
     a = ap.parse_args()
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     patterns = a.exclude + ([] if a.no_default_excludes else DEFAULT_EXCLUDES)
     excludes = [re.compile(x) for x in patterns]
-    records, inlinks = crawl(a.url, a.max_pages, a.workers, a.delay, a.timeout, a.user_agent, excludes)
+    records, inlinks = crawl(a.url, a.max_pages, a.workers, a.delay, a.timeout, a.user_agent, excludes, a.max_minutes)
     if len(records) <= 1:
         first = next(iter(records.values()), {})
         print(f"WARNING: only {len(records)} URL(s) crawled. First URL: status={first.get('Status Code')} "
-              f"{first.get('Status')}. The site may be blocking this crawler.")
+              f"{first.get('Status')}, redirect to: {first.get('Redirect URL') or '-'}. "
+              f"The site may be blocking this crawler.")
 
     with open(out / "internal_all.csv", "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=FIELDS)
